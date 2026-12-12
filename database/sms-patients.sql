@@ -18,9 +18,11 @@ create table if not exists public.sms_messages (
   sent_count int not null default 0,
   failed_count int not null default 0,
   status text not null default 'pending'
-    check (status in ('pending', 'sent', 'partial', 'failed')),
+    check (status in ('pending', 'sent', 'partial', 'failed', 'scheduled')),
   created_by uuid references auth.users (id) on delete set null,
-  created_at timestamptz not null default now()
+  created_at timestamptz not null default now(),
+  scheduled_at timestamptz,
+  audience text check (audience in ('all', 'never_messaged', 'latest_import'))
 );
 
 create table if not exists public.sms_recipients (
@@ -41,6 +43,10 @@ create index if not exists sms_recipients_provider_message_id_idx
 create index if not exists patients_name_idx on public.patients (name);
 create index if not exists patients_last_imported_at_idx
   on public.patients (last_imported_at desc nulls last);
+create index if not exists sms_messages_scheduled_at_idx
+  on public.sms_messages (scheduled_at) where scheduled_at is not null;
+create index if not exists sms_messages_audience_idx
+  on public.sms_messages (audience) where audience is not null;
 
 alter table public.patients enable row level security;
 alter table public.sms_messages enable row level security;

@@ -11,11 +11,13 @@ type Kind = "broadcast" | "single" | "feedback_invite";
 type Audience = "all" | "never_messaged" | "latest_import";
 
 type Body = {
-  action?: "send" | "status" | "balance";
+  action?: "send" | "schedule" | "cancel" | "status" | "balance";
   kind?: Kind;
   body?: string;
   patientId?: string;
   audience?: Audience;
+  scheduledAt?: string;
+  messageId?: string;
 };
 
 function atHost(username: string) {
@@ -115,6 +117,157 @@ Deno.serve(async (req) => {
         balance: String(balance),
         sandbox: atUsername === "sandbox",
       });
+    }
+
+    if (payload.action === "schedule") {
+      if (!payload.kind || !["broadcast", "feedback_invite"].includes(payload.kind)) {
+        return json({ error: "Scheduled messages only support broadcast and feedback_invite kinds." }, 400);
+      }
+      if (!payload.scheduledAt) return json({ error: "scheduledAt is required for scheduling." }, 400);
+      const scheduledAt = new Date(payload.scheduledAt);
+      if (isNaN(scheduledAt.getTime()) || scheduledAt <= new Date()) {
+        return json({ error: "scheduledAt must be a future date/time." }, 400);
+      }
+
+      // Validate message body
+      const messageBody = (payload.body ?? "").trim();
+      if (!messageBody) return json({ error: "Message body is required." }, 400);
+      if (countParts(messageBody) > MAX_PARTS) {
+        return json({ error: "Message exceeds the 3-SMS-part limit." }, 400);
+      }
+
+      // Resolve recipients to get count (but don't send yet)
+      const admin = createClient(supabaseUrl, serviceRoleKey, {
+        auth: { autoRefreshToken: false, persistSession: false },
+      });
+
+      type Patient = {
+        id: string;
+        phone: string;
+        do_not_message: boolean;
+        last_imported_at?: string | null;
+      };
+      let recipients: Patient[] = [];
+
+      for (let from = 0;; from += PAGE_SIZE) {
+        const { data, error } = await admin
+          .from("patients")
+          .select("id, phone, do_not_message, last_imported_at")
+          .eq("do_not_message", false)
+          .order("id")
+          .range(from, from + PAGE_SIZE - 1);
+        if (error) return json({ error: error.message }, 400);
+        recipients.push(...(data ?? []));
+        if (!data || data.length < PAGE_SIZE) break;
+      }
+
+      const audience: Audience =
+        payload.audience === "never_messaged"
+          ? "never_messaged"
+          : payload.audience === "latest_import"
+            ? "latest_import"
+            : "all";
+
+      if (audience === "never_messaged") {
+        const priorIds = new Set<string>();
+        const priorPhones = new Set<string>();
+        for (let from = 0;; from += PAGE_SIZE) {
+          const { data, error } = await admin
+            .from("sms_recipients")
+            .select("patient_id, phone")
+            .eq("status", "sent")
+            .order("id")
+            .range(from, from + PAGE_SIZE - 1);
+          if (error) return json({ error: error.message }, 400);
+          for (const row of data ?? []) {
+            if (row.patient_id) priorIds.add(String(row.patient_id));
+            if (row.phone) priorPhones.add(String(row.phone));
+          }
+          if (!data || data.length < PAGE_SIZE) break;
+        }
+        recipients = recipients.filter(
+          (patient) => !priorIds.has(patient.id) && !priorPhones.has(patient.phone)
+        );
+      } else if (audience === "latest_import") {
+        let latestImportAt: string | null = null;
+        for (const patient of recipients) {
+          const stamp = patient.last_imported_at;
+          if (!stamp) continue;
+          if (!latestImportAt || stamp > latestImportAt) latestImportAt = stamp;
+        }
+        if (!latestImportAt) {
+          return json({ error: "No patients from the latest import." }, 400);
+        }
+        recipients = recipients.filter(
+          (patient) => patient.last_imported_at === latestImportAt
+        );
+      }
+
+      if (!recipients.length) {
+        return json(
+          {
+            error:
+              payload.audience === "never_messaged"
+                ? "No never-messaged patients are eligible."
+                : payload.audience === "latest_import"
+                  ? "No patients from the latest import."
+                  : "No recipients to message.",
+          },
+          400
+        );
+      }
+
+      // Create message with scheduled status
+      const { data: msg, error: msgError } = await admin
+        .from("sms_messages")
+        .insert({
+          kind: payload.kind,
+          body: messageBody,
+          recipient_count: recipients.length,
+          status: "scheduled",
+          created_by: userData.user.id,
+          scheduled_at: payload.scheduledAt,
+          audience: payload.audience,
+        })
+        .select("id")
+        .single();
+      if (msgError || !msg) return json({ error: msgError?.message ?? "Could not create scheduled message." }, 400);
+
+      return json({
+        ok: true,
+        messageId: msg.id,
+        recipientCount: recipients.length,
+        scheduledAt: payload.scheduledAt,
+        status: "scheduled",
+      });
+    }
+
+    if (payload.action === "cancel") {
+      if (!payload.messageId) return json({ error: "messageId is required for cancellation." }, 400);
+
+      const admin = createClient(supabaseUrl, serviceRoleKey, {
+        auth: { autoRefreshToken: false, persistSession: false },
+      });
+
+      // Check if message exists and is scheduled
+      const { data: msg, error: msgError } = await admin
+        .from("sms_messages")
+        .select("id, status")
+        .eq("id", payload.messageId)
+        .maybeSingle();
+      if (msgError || !msg) return json({ error: "Message not found." }, 404);
+      if (msg.status !== "scheduled") {
+        return json({ error: "Only scheduled messages can be cancelled." }, 400);
+      }
+
+      // Delete the scheduled message
+      const { error: deleteError } = await admin
+        .from("sms_messages")
+        .delete()
+        .eq("id", payload.messageId);
+      if (deleteError) return json({ error: deleteError.message }, 500);
+
+      return json({ ok: true, message: "Scheduled message cancelled." });
     }
 
     if (payload.action !== "send") return json({ error: "Unknown action." }, 400);
@@ -232,6 +385,7 @@ Deno.serve(async (req) => {
         recipient_count: recipients.length,
         status: "pending",
         created_by: userData.user.id,
+            audience: kind === "single" ? null : payload.audience,
       })
       .select("id")
       .single();

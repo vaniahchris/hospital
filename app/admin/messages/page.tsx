@@ -61,8 +61,10 @@ type SmsMessage = {
   recipient_count: number;
   sent_count: number;
   failed_count: number;
-  status: 'pending' | 'sent' | 'partial' | 'failed';
+  status: 'pending' | 'sent' | 'partial' | 'failed' | 'scheduled';
   created_at: string;
+  scheduled_at?: string | null;
+  audience?: Audience | null;
   sms_recipients?: { phone: string }[] | null;
 };
 
@@ -115,7 +117,7 @@ function phonesLabel(recipients?: { phone: string }[] | null) {
 }
 
 const MESSAGE_SELECT =
-  'id, kind, body, recipient_count, sent_count, failed_count, status, created_at, sms_recipients(phone)';
+  'id, kind, body, recipient_count, sent_count, failed_count, status, created_at, scheduled_at, audience, sms_recipients(phone)';
 
 export default function Messages() {
   const [kind, setKind] = useState<MessageKind>('broadcast');
@@ -123,6 +125,7 @@ export default function Messages() {
   const [body, setBody] = useState('');
   const [patientId, setPatientId] = useState('');
   const [patientQuery, setPatientQuery] = useState('');
+  const [scheduledAt, setScheduledAt] = useState('');
   const [patients, setPatients] = useState<Patient[]>([]);
   const [messagedPatientIds, setMessagedPatientIds] = useState<Set<string>>(new Set());
   const [messagedPhones, setMessagedPhones] = useState<Set<string>>(new Set());
@@ -189,6 +192,7 @@ export default function Messages() {
       .slice(0, 40);
   }, [patients, patientQuery]);
   const needsConfirmation = kind !== 'single';
+    const isScheduled = !!scheduledAt;
   const canSend =
     !!body.trim() &&
     isWithinSmsPartLimit(body) &&
@@ -348,14 +352,21 @@ export default function Messages() {
     setSendError('');
     setSuccess('');
 
-    const { data, error } = await createClient().functions.invoke<SendResult>('sms-send', {
-      body: {
+      const payload: any = {
         action: 'send',
         kind,
         body: body.trim(),
         patientId: kind === 'single' ? patientId : undefined,
         audience: kind === 'single' ? undefined : audience,
-      },
+      };
+
+      if (isScheduled) {
+        payload.action = 'schedule';
+        payload.scheduledAt = scheduledAt;
+      }
+
+    const { data, error } = await createClient().functions.invoke<SendResult>('sms-send', {
+        body: payload,
     });
 
     setSending(false);
@@ -368,18 +379,22 @@ export default function Messages() {
       return;
     }
 
-    const failed = data?.failedCount ?? 0;
-    const failurePreview = (data?.failures ?? [])
-      .slice(0, 3)
-      .map((item) => `${item.phone}: ${item.error}`)
-      .join(' · ');
-    setSuccess(
-      failed > 0
-        ? `Send complete: ${data?.sentCount ?? 0} sent, ${failed} failed out of ${data?.recipientCount ?? 0}.${
-            failurePreview ? ` First failures — ${failurePreview}` : ''
-          } Click the latest history row to inspect failed numbers.`
-        : `Send complete: ${data?.sentCount ?? 0} sent, ${failed} failed out of ${data?.recipientCount ?? 0}.`
-    );
+      if (isScheduled) {
+        setSuccess(`Message scheduled for ${new Date(scheduledAt).toLocaleString()}.`);
+      } else {
+        const failed = data?.failedCount ?? 0;
+        const failurePreview = (data?.failures ?? [])
+          .slice(0, 3)
+          .map((item) => `${item.phone}: ${item.error}`)
+          .join(' · ');
+        setSuccess(
+          failed > 0
+            ? `Send complete: ${data?.sentCount ?? 0} sent, ${failed} failed out of ${data?.recipientCount ?? 0}.${
+                failurePreview ? ` First failures — ${failurePreview}` : ''
+              } Click the latest history row to inspect failed numbers.`
+            : `Send complete: ${data?.sentCount ?? 0} sent, ${failed} failed out of ${data?.recipientCount ?? 0}.`
+        );
+      }
     try {
       await loadHistory();
       const supabase = createClient();
@@ -408,12 +423,39 @@ export default function Messages() {
         .order('created_at', { ascending: false })
         .limit(1)
         .maybeSingle();
-      if (latest) {
-        await selectMessage(latest as SmsMessage, failed > 0 ? 'failed' : 'all');
+            if (latest && !isScheduled) {
+              const latestFailed = (latest as SmsMessage).failed_count ?? 0;
+              await selectMessage(latest as SmsMessage, latestFailed > 0 ? 'failed' : 'all');
       }
     } catch (historyError) {
       setLoadError(historyError instanceof Error ? historyError.message : 'Could not refresh history.');
     }
+  }
+
+  async function cancelScheduledMessage(messageId: string) {
+    setSending(true);
+    setSendError('');
+    setSuccess('');
+
+    const { data, error } = await createClient().functions.invoke<SendResult>('sms-send', {
+      body: {
+        action: 'cancel',
+        messageId,
+      },
+    });
+
+    setSending(false);
+    if (error) {
+      setSendError(await invokeErrorMessage(error, 'Could not cancel scheduled message.'));
+      return;
+    }
+    if (data?.error) {
+      setSendError(data.error);
+      return;
+    }
+
+    setSuccess('Scheduled message cancelled.');
+    await loadHistory();
   }
 
   async function selectMessage(message: SmsMessage, filter: RecipientFilter = 'all') {
@@ -671,6 +713,25 @@ export default function Messages() {
               ) : null}
             </div>
 
+                          {kind !== 'single' && (
+                            <div className="grid gap-2">
+                              <Label htmlFor="message-scheduled-at">Schedule for later</Label>
+                              <Input
+                                id="message-scheduled-at"
+                                type="datetime-local"
+                                value={scheduledAt}
+                                onChange={(event) => setScheduledAt(event.target.value)}
+                                className="w-full sm:max-w-md"
+                                min={new Date().toISOString().slice(0, 16)}
+                              />
+                              {scheduledAt && (
+                                <p className="text-xs text-muted-foreground">
+                                  Scheduled for {new Date(scheduledAt).toLocaleString()}
+                                </p>
+                              )}
+                            </div>
+                          )}
+
             {sendError ? (
               <Alert variant="destructive">
                 <AlertDescription>{sendError}</AlertDescription>
@@ -692,9 +753,11 @@ export default function Messages() {
               <Send data-icon="inline-start" />
               {sending
                 ? 'Sending…'
-                : kind === 'single'
-                  ? 'Send message'
-                  : `Send to ${eligibleCount || 0}`}
+                            : isScheduled
+                              ? `Schedule for ${eligibleCount || 0}`
+                              : kind === 'single'
+                                ? 'Send message'
+                                : `Send to ${eligibleCount || 0}`}
             </Button>
           </CardContent>
         </Card>
@@ -714,11 +777,16 @@ export default function Messages() {
                   <TableHead>Message</TableHead>
                   <TableHead>Status</TableHead>
                   <TableHead className="text-right">Sent / Failed / Total</TableHead>
+                                <TableHead>Actions</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {pagedMessages.map((message) => {
                   const phoneText = phonesLabel(message.sms_recipients);
+                                const isScheduled = message.status === 'scheduled';
+                                const displayDate = isScheduled && message.scheduled_at
+                                  ? `${new Date(message.created_at).toLocaleString()} (scheduled: ${new Date(message.scheduled_at).toLocaleString()})`
+                                  : new Date(message.created_at).toLocaleString();
                   return (
                     <TableRow
                       key={message.id}
@@ -735,7 +803,7 @@ export default function Messages() {
                         }
                       }}
                     >
-                      <TableCell>{new Date(message.created_at).toLocaleString()}</TableCell>
+                                    <TableCell className="max-w-[14rem]">{displayDate}</TableCell>
                       <TableCell>{kindLabel(message.kind)}</TableCell>
                       <TableCell className="max-w-[12rem] truncate" title={phoneText}>
                         {phoneText}
@@ -748,7 +816,9 @@ export default function Messages() {
                           variant={
                             message.status === 'failed' || message.failed_count > 0
                               ? 'destructive'
-                              : 'secondary'
+                                            : message.status === 'scheduled'
+                                              ? 'outline'
+                                              : 'secondary'
                           }
                         >
                           {message.status}
@@ -758,6 +828,21 @@ export default function Messages() {
                       <TableCell className="text-right tabular-nums">
                         {message.sent_count} / {message.failed_count} / {message.recipient_count}
                       </TableCell>
+                                    <TableCell>
+                                      {isScheduled && (
+                                        <Button
+                                          variant="ghost"
+                                          size="sm"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            cancelScheduledMessage(message.id);
+                                          }}
+                                          className="text-destructive hover:text-destructive"
+                                        >
+                                          Cancel
+                                        </Button>
+                                      )}
+                                    </TableCell>
                     </TableRow>
                   );
                 })}
