@@ -22,7 +22,8 @@ create table if not exists public.sms_messages (
   created_by uuid references auth.users (id) on delete set null,
   created_at timestamptz not null default now(),
   scheduled_at timestamptz,
-  audience text check (audience in ('all', 'never_messaged', 'latest_import'))
+  audience text check (audience in ('all', 'never_messaged', 'latest_import')),
+  patient_id uuid references public.patients (id) on delete set null
 );
 
 create table if not exists public.sms_recipients (

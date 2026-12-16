@@ -106,31 +106,57 @@ Deno.serve(async (req) => {
     let totalProcessed = 0;
 
     for (const message of scheduledMessages) {
-      // Update status to pending to prevent duplicate processing
-      const { error: updateError } = await admin
+      // Claim the row so overlapping runs cannot send it twice.
+      const { data: claimed, error: updateError } = await admin
         .from("sms_messages")
         .update({ status: "pending" })
-        .eq("id", message.id);
+        .eq("id", message.id)
+        .eq("status", "scheduled")
+        .select("id")
+        .maybeSingle();
 
       if (updateError) {
         console.error("Failed to update message status", updateError.message, { id: message.id });
         continue;
       }
+      if (!claimed) continue;
 
       // Resolve recipients based on message kind and audience
       let recipients: Patient[] = [];
 
       if (message.kind === "single") {
-        // For single messages, we need to get the patient from the original request
-        // We'll store patient_id in a separate column or in the body metadata
-        // For now, we'll skip single messages in scheduled sends (they should be sent immediately)
-        console.warn("Scheduled single messages not yet supported", { id: message.id });
-        await admin
-          .from("sms_messages")
-          .update({ status: "failed", failed_count: 1 })
-          .eq("id", message.id);
-        continue;
-      }
+        const patientId = (message as any).patient_id;
+        if (!patientId) {
+          console.warn("Scheduled single message missing patient_id", { id: message.id });
+          await admin
+            .from("sms_messages")
+            .update({ status: "failed", failed_count: 1 })
+            .eq("id", message.id);
+          continue;
+        }
+        const { data: patient, error: patientError } = await admin
+          .from("patients")
+          .select("id, phone, do_not_message")
+          .eq("id", patientId)
+          .maybeSingle();
+        if (patientError || !patient) {
+          console.warn("Patient not found for scheduled single message", { id: message.id, patientId });
+          await admin
+            .from("sms_messages")
+            .update({ status: "failed", failed_count: 1 })
+            .eq("id", message.id);
+          continue;
+        }
+        if (patient.do_not_message) {
+          console.warn("Patient is do-not-message for scheduled single message", { id: message.id, patientId });
+          await admin
+            .from("sms_messages")
+            .update({ status: "failed", failed_count: 1 })
+            .eq("id", message.id);
+          continue;
+        }
+        recipients = [{ id: patient.id, phone: patient.phone }];
+      } else {
 
       // For broadcast and feedback_invite, resolve recipients
       for (let from = 0;; from += PAGE_SIZE) {
@@ -148,14 +174,15 @@ Deno.serve(async (req) => {
         if (!data || data.length < PAGE_SIZE) break;
       }
 
-      const audience: Audience =
-        (message as any).audience === "never_messaged"
-          ? "never_messaged"
-          : (message as any).audience === "latest_import"
-            ? "latest_import"
-            : "all";
+      if (message.kind !== "single") {
+        const audience: Audience =
+          (message as any).audience === "never_messaged"
+            ? "never_messaged"
+            : (message as any).audience === "latest_import"
+              ? "latest_import"
+              : "all";
 
-      if (audience === "never_messaged") {
+        if (audience === "never_messaged") {
         const priorIds = new Set<string>();
         const priorPhones = new Set<string>();
         for (let from = 0;; from += PAGE_SIZE) {
@@ -195,6 +222,8 @@ Deno.serve(async (req) => {
         recipients = recipients.filter(
           (patient) => patient.last_imported_at === latestImportAt
         );
+        }
+      }
       }
 
       if (!recipients.length) {

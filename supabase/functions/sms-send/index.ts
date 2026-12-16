@@ -120,8 +120,8 @@ Deno.serve(async (req) => {
     }
 
     if (payload.action === "schedule") {
-      if (!payload.kind || !["broadcast", "feedback_invite"].includes(payload.kind)) {
-        return json({ error: "Scheduled messages only support broadcast and feedback_invite kinds." }, 400);
+      if (!payload.kind || !["broadcast", "single", "feedback_invite"].includes(payload.kind)) {
+        return json({ error: "Scheduled messages only support broadcast, single, and feedback_invite kinds." }, 400);
       }
       if (!payload.scheduledAt) return json({ error: "scheduledAt is required for scheduling." }, 400);
       const scheduledAt = new Date(payload.scheduledAt);
@@ -136,85 +136,103 @@ Deno.serve(async (req) => {
         return json({ error: "Message exceeds the 3-SMS-part limit." }, 400);
       }
 
-      // Resolve recipients to get count (but don't send yet)
       const admin = createClient(supabaseUrl, serviceRoleKey, {
         auth: { autoRefreshToken: false, persistSession: false },
       });
 
-      type Patient = {
-        id: string;
-        phone: string;
-        do_not_message: boolean;
-        last_imported_at?: string | null;
-      };
-      let recipients: Patient[] = [];
+      let recipients: { id: string; phone: string }[] = [];
+      let patientId: string | null = null;
 
-      for (let from = 0;; from += PAGE_SIZE) {
-        const { data, error } = await admin
+      if (payload.kind === "single") {
+        if (!payload.patientId) {
+          return json({ error: "patientId is required for single scheduled messages." }, 400);
+        }
+        const { data: patient, error: patientError } = await admin
           .from("patients")
-          .select("id, phone, do_not_message, last_imported_at")
-          .eq("do_not_message", false)
-          .order("id")
-          .range(from, from + PAGE_SIZE - 1);
-        if (error) return json({ error: error.message }, 400);
-        recipients.push(...(data ?? []));
-        if (!data || data.length < PAGE_SIZE) break;
-      }
+          .select("id, phone, do_not_message")
+          .eq("id", payload.patientId)
+          .maybeSingle();
+        if (patientError || !patient) return json({ error: "Patient not found." }, 400);
+        if (patient.do_not_message) return json({ error: "This patient is marked do not message." }, 400);
+        recipients = [{ id: patient.id, phone: patient.phone }];
+        patientId = patient.id;
+      } else {
+        // Resolve recipients to get count (but don't send yet)
+        type Patient = {
+          id: string;
+          phone: string;
+          do_not_message: boolean;
+          last_imported_at?: string | null;
+        };
+        recipients = [];
 
-      const audience: Audience =
-        payload.audience === "never_messaged"
-          ? "never_messaged"
-          : payload.audience === "latest_import"
-            ? "latest_import"
-            : "all";
-
-      if (audience === "never_messaged") {
-        const priorIds = new Set<string>();
-        const priorPhones = new Set<string>();
         for (let from = 0;; from += PAGE_SIZE) {
           const { data, error } = await admin
-            .from("sms_recipients")
-            .select("patient_id, phone")
-            .eq("status", "sent")
+            .from("patients")
+            .select("id, phone, do_not_message, last_imported_at")
+            .eq("do_not_message", false)
             .order("id")
             .range(from, from + PAGE_SIZE - 1);
           if (error) return json({ error: error.message }, 400);
-          for (const row of data ?? []) {
-            if (row.patient_id) priorIds.add(String(row.patient_id));
-            if (row.phone) priorPhones.add(String(row.phone));
-          }
+          recipients.push(...(data ?? []));
           if (!data || data.length < PAGE_SIZE) break;
         }
-        recipients = recipients.filter(
-          (patient) => !priorIds.has(patient.id) && !priorPhones.has(patient.phone)
-        );
-      } else if (audience === "latest_import") {
-        let latestImportAt: string | null = null;
-        for (const patient of recipients) {
-          const stamp = patient.last_imported_at;
-          if (!stamp) continue;
-          if (!latestImportAt || stamp > latestImportAt) latestImportAt = stamp;
-        }
-        if (!latestImportAt) {
-          return json({ error: "No patients from the latest import." }, 400);
-        }
-        recipients = recipients.filter(
-          (patient) => patient.last_imported_at === latestImportAt
-        );
-      }
 
-      if (!recipients.length) {
-        return json(
-          {
-            error:
-              payload.audience === "never_messaged"
-                ? "No never-messaged patients are eligible."
-                : payload.audience === "latest_import"
-                  ? "No patients from the latest import."
-                  : "No recipients to message.",
-          },
-          400
-        );
+        const audience: Audience =
+          payload.audience === "never_messaged"
+            ? "never_messaged"
+            : payload.audience === "latest_import"
+              ? "latest_import"
+              : "all";
+
+        if (audience === "never_messaged") {
+          const priorIds = new Set<string>();
+          const priorPhones = new Set<string>();
+          for (let from = 0;; from += PAGE_SIZE) {
+            const { data, error } = await admin
+              .from("sms_recipients")
+              .select("patient_id, phone")
+              .eq("status", "sent")
+              .order("id")
+              .range(from, from + PAGE_SIZE - 1);
+            if (error) return json({ error: error.message }, 400);
+            for (const row of data ?? []) {
+              if (row.patient_id) priorIds.add(String(row.patient_id));
+              if (row.phone) priorPhones.add(String(row.phone));
+            }
+            if (!data || data.length < PAGE_SIZE) break;
+          }
+          recipients = recipients.filter(
+            (patient) => !priorIds.has(patient.id) && !priorPhones.has(patient.phone)
+          );
+        } else if (audience === "latest_import") {
+          let latestImportAt: string | null = null;
+          for (const patient of recipients) {
+            const stamp = patient.last_imported_at;
+            if (!stamp) continue;
+            if (!latestImportAt || stamp > latestImportAt) latestImportAt = stamp;
+          }
+          if (!latestImportAt) {
+            return json({ error: "No patients from the latest import." }, 400);
+          }
+          recipients = recipients.filter(
+            (patient) => patient.last_imported_at === latestImportAt
+          );
+        }
+
+        if (!recipients.length) {
+          return json(
+            {
+              error:
+                payload.audience === "never_messaged"
+                  ? "No never-messaged patients are eligible."
+                  : payload.audience === "latest_import"
+                    ? "No patients from the latest import."
+                    : "No recipients to message.",
+            },
+            400
+          );
+        }
       }
 
       // Create message with scheduled status
@@ -227,7 +245,8 @@ Deno.serve(async (req) => {
           status: "scheduled",
           created_by: userData.user.id,
           scheduled_at: payload.scheduledAt,
-          audience: payload.audience,
+          audience: payload.kind === "single" ? undefined : payload.audience,
+          patient_id: patientId,
         })
         .select("id")
         .single();

@@ -116,6 +116,12 @@ function phonesLabel(recipients?: { phone: string }[] | null) {
   return `${recipients[0].phone} (+${recipients.length - 1} more)`;
 }
 
+function localDateTimeMin() {
+  const now = new Date();
+  now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
+  return now.toISOString().slice(0, 16);
+}
+
 const MESSAGE_SELECT =
   'id, kind, body, recipient_count, sent_count, failed_count, status, created_at, scheduled_at, audience, sms_recipients(phone)';
 
@@ -362,7 +368,7 @@ export default function Messages() {
 
       if (isScheduled) {
         payload.action = 'schedule';
-        payload.scheduledAt = scheduledAt;
+        payload.scheduledAt = new Date(scheduledAt).toISOString();
       }
 
     const { data, error } = await createClient().functions.invoke<SendResult>('sms-send', {
@@ -713,24 +719,22 @@ export default function Messages() {
               ) : null}
             </div>
 
-                          {kind !== 'single' && (
-                            <div className="grid gap-2">
-                              <Label htmlFor="message-scheduled-at">Schedule for later</Label>
-                              <Input
-                                id="message-scheduled-at"
-                                type="datetime-local"
-                                value={scheduledAt}
-                                onChange={(event) => setScheduledAt(event.target.value)}
-                                className="w-full sm:max-w-md"
-                                min={new Date().toISOString().slice(0, 16)}
-                              />
-                              {scheduledAt && (
-                                <p className="text-xs text-muted-foreground">
-                                  Scheduled for {new Date(scheduledAt).toLocaleString()}
-                                </p>
-                              )}
-                            </div>
-                          )}
+                          <div className="grid gap-2">
+                            <Label htmlFor="message-scheduled-at">Schedule for later</Label>
+                            <Input
+                              id="message-scheduled-at"
+                              type="datetime-local"
+                              value={scheduledAt}
+                              onChange={(event) => setScheduledAt(event.target.value)}
+                              className="w-full sm:max-w-md"
+                              min={localDateTimeMin()}
+                            />
+                            {scheduledAt && (
+                              <p className="text-xs text-muted-foreground">
+                                Scheduled for {new Date(scheduledAt).toLocaleString()}
+                              </p>
+                            )}
+                          </div>
 
             {sendError ? (
               <Alert variant="destructive">
@@ -754,7 +758,9 @@ export default function Messages() {
               {sending
                 ? 'Sending…'
                             : isScheduled
-                              ? `Schedule for ${eligibleCount || 0}`
+                              ? kind === 'single'
+                                ? 'Schedule message'
+                                : `Schedule for ${eligibleCount || 0}`
                               : kind === 'single'
                                 ? 'Send message'
                                 : `Send to ${eligibleCount || 0}`}
