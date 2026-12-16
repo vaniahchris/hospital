@@ -109,6 +109,12 @@ function kindLabel(kind: MessageKind) {
   return kind[0].toUpperCase() + kind.slice(1);
 }
 
+function statusLabel(status: SmsMessage['status']) {
+  if (status === 'scheduled') return 'Scheduled';
+  if (status === 'partial') return 'Partial';
+  return status[0].toUpperCase() + status.slice(1);
+}
+
 function phonesLabel(recipients?: { phone: string }[] | null) {
   if (!recipients?.length) return '—';
   if (recipients.length === 1) return recipients[0].phone;
@@ -143,6 +149,7 @@ export default function Messages() {
   const [sending, setSending] = useState(false);
   const [recipientLoading, setRecipientLoading] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [sendNowTarget, setSendNowTarget] = useState<SmsMessage | null>(null);
   const [loadError, setLoadError] = useState('');
   const [statusError, setStatusError] = useState('');
   const [sendError, setSendError] = useState('');
@@ -461,6 +468,37 @@ export default function Messages() {
     }
 
     setSuccess('Scheduled message cancelled.');
+    await loadHistory();
+  }
+
+  async function sendScheduledNow(message: SmsMessage) {
+    setSending(true);
+    setSendError('');
+    setSuccess('');
+    setSendNowTarget(null);
+
+    const { data, error } = await createClient().functions.invoke<SendResult>('sms-send', {
+      body: {
+        action: 'send_now',
+        messageId: message.id,
+      },
+    });
+
+    setSending(false);
+    if (error) {
+      setSendError(await invokeErrorMessage(error, 'Could not send the scheduled message.'));
+      return;
+    }
+    if (data?.error) {
+      setSendError(data.error);
+      await loadHistory();
+      return;
+    }
+
+    const failed = data?.failedCount ?? 0;
+    setSuccess(
+      `Send complete: ${data?.sentCount ?? 0} sent, ${failed} failed out of ${data?.recipientCount ?? 0}.`
+    );
     await loadHistory();
   }
 
@@ -788,11 +826,11 @@ export default function Messages() {
               </TableHeader>
               <TableBody>
                 {pagedMessages.map((message) => {
-                  const phoneText = phonesLabel(message.sms_recipients);
-                                const isScheduled = message.status === 'scheduled';
-                                const displayDate = isScheduled && message.scheduled_at
-                                  ? `${new Date(message.created_at).toLocaleString()} (scheduled: ${new Date(message.scheduled_at).toLocaleString()})`
-                                  : new Date(message.created_at).toLocaleString();
+                  const isScheduled = message.status === 'scheduled';
+                  const phoneText =
+                    isScheduled && !message.sms_recipients?.length
+                      ? `${message.recipient_count} waiting`
+                      : phonesLabel(message.sms_recipients);
                   return (
                     <TableRow
                       key={message.id}
@@ -809,7 +847,16 @@ export default function Messages() {
                         }
                       }}
                     >
-                                    <TableCell className="max-w-[14rem]">{displayDate}</TableCell>
+                      <TableCell className="whitespace-normal">
+                        <div className="flex min-w-[11rem] flex-col gap-0.5">
+                          <span>{new Date(message.created_at).toLocaleString()}</span>
+                          {isScheduled && message.scheduled_at ? (
+                            <span className="text-xs text-muted-foreground">
+                              Sends {new Date(message.scheduled_at).toLocaleString()}
+                            </span>
+                          ) : null}
+                        </div>
+                      </TableCell>
                       <TableCell>{kindLabel(message.kind)}</TableCell>
                       <TableCell className="max-w-[12rem] truncate" title={phoneText}>
                         {phoneText}
@@ -822,33 +869,47 @@ export default function Messages() {
                           variant={
                             message.status === 'failed' || message.failed_count > 0
                               ? 'destructive'
-                                            : message.status === 'scheduled'
-                                              ? 'outline'
-                                              : 'secondary'
+                              : message.status === 'scheduled'
+                                ? 'outline'
+                                : 'secondary'
                           }
                         >
-                          {message.status}
+                          {statusLabel(message.status)}
                           {message.failed_count > 0 ? ` · ${message.failed_count} failed` : ''}
                         </Badge>
                       </TableCell>
                       <TableCell className="text-right tabular-nums">
                         {message.sent_count} / {message.failed_count} / {message.recipient_count}
                       </TableCell>
-                                    <TableCell>
-                                      {isScheduled && (
-                                        <Button
-                                          variant="ghost"
-                                          size="sm"
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            cancelScheduledMessage(message.id);
-                                          }}
-                                          className="text-destructive hover:text-destructive"
-                                        >
-                                          Cancel
-                                        </Button>
-                                      )}
-                                    </TableCell>
+                      <TableCell>
+                        {isScheduled ? (
+                          <div className="flex items-center justify-end gap-1">
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              disabled={sending}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                setSendNowTarget(message);
+                              }}
+                            >
+                              Send now
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              disabled={sending}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                cancelScheduledMessage(message.id);
+                              }}
+                              className="text-destructive hover:text-destructive"
+                            >
+                              Cancel
+                            </Button>
+                          </div>
+                        ) : null}
+                      </TableCell>
                     </TableRow>
                   );
                 })}
@@ -964,6 +1025,32 @@ export default function Messages() {
           </Card>
         ) : null}
       </main>
+
+      <AlertDialog open={!!sendNowTarget} onOpenChange={(open) => !open && setSendNowTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              Send this message now to {sendNowTarget?.recipient_count ?? 0} patients?
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              This skips the scheduled time and sends immediately. Patients marked do not message
+              are still skipped.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={sending}>Keep scheduled</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={sending || !sendNowTarget}
+              onClick={(event) => {
+                event.preventDefault();
+                if (sendNowTarget) void sendScheduledNow(sendNowTarget);
+              }}
+            >
+              {sending ? 'Sending…' : 'Send now'}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
         <AlertDialogContent>

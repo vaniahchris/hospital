@@ -11,7 +11,7 @@ type Kind = "broadcast" | "single" | "feedback_invite";
 type Audience = "all" | "never_messaged" | "latest_import";
 
 type Body = {
-  action?: "send" | "schedule" | "cancel" | "status" | "balance";
+  action?: "send" | "schedule" | "cancel" | "send_now" | "status" | "balance";
   kind?: Kind;
   body?: string;
   patientId?: string;
@@ -55,6 +55,220 @@ function phoneLookupKey(raw: string): string {
   if (digits.startsWith("0") && digits.length === 10) return `256${digits.slice(1)}`;
   if (digits.length === 9 && digits.startsWith("7")) return `256${digits}`;
   return digits;
+}
+
+type Recipient = { id: string; phone: string };
+
+async function resolveScheduledRecipients(
+  admin: ReturnType<typeof createClient>,
+  message: { kind: string; audience?: string | null; patient_id?: string | null }
+): Promise<{ recipients: Recipient[]; error?: string }> {
+  if (message.kind === "single") {
+    if (!message.patient_id) return { recipients: [], error: "This scheduled message is missing a patient." };
+    const { data: patient, error } = await admin
+      .from("patients")
+      .select("id, phone, do_not_message")
+      .eq("id", message.patient_id)
+      .maybeSingle();
+    if (error || !patient) return { recipients: [], error: "Patient not found." };
+    if (patient.do_not_message) return { recipients: [], error: "This patient is marked do not message." };
+    return { recipients: [{ id: patient.id, phone: patient.phone }] };
+  }
+
+  const recipients: Array<Recipient & { last_imported_at?: string | null }> = [];
+  for (let from = 0;; from += PAGE_SIZE) {
+    const { data, error } = await admin
+      .from("patients")
+      .select("id, phone, do_not_message, last_imported_at")
+      .eq("do_not_message", false)
+      .order("id")
+      .range(from, from + PAGE_SIZE - 1);
+    if (error) return { recipients: [], error: error.message };
+    recipients.push(...(data ?? []));
+    if (!data || data.length < PAGE_SIZE) break;
+  }
+
+  const audience: Audience =
+    message.audience === "never_messaged"
+      ? "never_messaged"
+      : message.audience === "latest_import"
+        ? "latest_import"
+        : "all";
+
+  if (audience === "never_messaged") {
+    const priorIds = new Set<string>();
+    const priorPhones = new Set<string>();
+    for (let from = 0;; from += PAGE_SIZE) {
+      const { data, error } = await admin
+        .from("sms_recipients")
+        .select("patient_id, phone")
+        .eq("status", "sent")
+        .order("id")
+        .range(from, from + PAGE_SIZE - 1);
+      if (error) return { recipients: [], error: error.message };
+      for (const row of data ?? []) {
+        if (row.patient_id) priorIds.add(String(row.patient_id));
+        if (row.phone) priorPhones.add(String(row.phone));
+      }
+      if (!data || data.length < PAGE_SIZE) break;
+    }
+    return {
+      recipients: recipients.filter(
+        (patient) => !priorIds.has(patient.id) && !priorPhones.has(patient.phone)
+      ),
+    };
+  }
+
+  if (audience === "latest_import") {
+    let latestImportAt: string | null = null;
+    for (const patient of recipients) {
+      const stamp = patient.last_imported_at;
+      if (!stamp) continue;
+      if (!latestImportAt || stamp > latestImportAt) latestImportAt = stamp;
+    }
+    if (!latestImportAt) return { recipients: [], error: "No patients from the latest import." };
+    return {
+      recipients: recipients.filter((patient) => patient.last_imported_at === latestImportAt),
+    };
+  }
+
+  return { recipients };
+}
+
+async function deliverToRecipients(options: {
+  admin: ReturnType<typeof createClient>;
+  messageId: string;
+  recipients: Recipient[];
+  messageBody: string;
+  atUsername: string;
+  atApiKey: string;
+  atSender: string;
+}) {
+  const host = atHost(options.atUsername);
+  let sentCount = 0;
+  let failedCount = 0;
+  const failures: { phone: string; error: string }[] = [];
+  const recipientRows: Record<string, unknown>[] = [];
+
+  for (let i = 0; i < options.recipients.length; i += BATCH) {
+    const batch = options.recipients.slice(i, i + BATCH);
+    const form = new URLSearchParams();
+    form.set("username", options.atUsername);
+    form.set("to", batch.map((r) => r.phone).join(","));
+    form.set("message", options.messageBody);
+    if (options.atSender) form.set("from", options.atSender);
+
+    const atRes = await fetch(`${host}/version1/messaging`, {
+      method: "POST",
+      headers: {
+        apiKey: options.atApiKey,
+        Accept: "application/json",
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: form.toString(),
+    });
+
+    const atJson = await atRes.json().catch(() => null);
+    if (!atRes.ok) {
+      const err =
+        atJson?.SMSMessageData?.Message ??
+        atJson?.message ??
+        `Africa's Talking error (${atRes.status})`;
+      for (const r of batch) {
+        failedCount++;
+        failures.push({ phone: r.phone, error: String(err) });
+        recipientRows.push({
+          message_id: options.messageId,
+          patient_id: r.id,
+          phone: r.phone,
+          status: "failed",
+          error: String(err),
+        });
+      }
+      continue;
+    }
+
+    const recipientsOut = atJson?.SMSMessageData?.Recipients ?? [];
+    const byPhone = new Map<
+      string,
+      { statusCode: number; status: string; messageId?: string; cost?: string; number?: string }
+    >();
+    for (const item of recipientsOut) {
+      if (!item?.number) continue;
+      byPhone.set(phoneLookupKey(String(item.number)), item);
+    }
+
+    for (const r of batch) {
+      const hit = byPhone.get(phoneLookupKey(r.phone));
+      const ok = hit && [100, 101, 102].includes(Number(hit.statusCode));
+      if (ok) {
+        sentCount++;
+        recipientRows.push({
+          message_id: options.messageId,
+          patient_id: r.id,
+          phone: r.phone,
+          status: "sent",
+          provider_message_id: hit?.messageId ?? null,
+          cost: hit?.cost ?? null,
+        });
+      } else {
+        failedCount++;
+        const err = hit
+          ? `${hit.status || "Rejected"} (code ${hit.statusCode ?? "—"})`
+          : "No Africa's Talking response for this number";
+        failures.push({ phone: r.phone, error: String(err) });
+        recipientRows.push({
+          message_id: options.messageId,
+          patient_id: r.id,
+          phone: r.phone,
+          status: "failed",
+          error: String(err),
+          provider_message_id: hit?.messageId ?? null,
+          cost: hit?.cost ?? null,
+        });
+      }
+    }
+  }
+
+  const status = failedCount === 0 ? "sent" : sentCount === 0 ? "failed" : "partial";
+  const { error: recipientsError } = await options.admin.from("sms_recipients").insert(recipientRows);
+  const { error: messageError } = await options.admin
+    .from("sms_messages")
+    .update({
+      sent_count: sentCount,
+      failed_count: failedCount,
+      recipient_count: options.recipients.length,
+      status,
+    })
+    .eq("id", options.messageId);
+
+  if (recipientsError || messageError) {
+    const details = [
+      recipientsError && `recipient results: ${recipientsError.message}`,
+      messageError && `message status: ${messageError.message}`,
+    ]
+      .filter(Boolean)
+      .join("; ");
+    return {
+      error: `Africa's Talking send completed, but database persistence failed: ${details}`,
+      messageId: options.messageId,
+      recipientCount: options.recipients.length,
+      sentCount,
+      failedCount,
+      status,
+      failures: failures.slice(0, 20),
+    };
+  }
+
+  return {
+    ok: true,
+    messageId: options.messageId,
+    recipientCount: options.recipients.length,
+    sentCount,
+    failedCount,
+    status,
+    failures: failures.slice(0, 20),
+  };
 }
 
 Deno.serve(async (req) => {
@@ -289,6 +503,56 @@ Deno.serve(async (req) => {
       return json({ ok: true, message: "Scheduled message cancelled." });
     }
 
+    if (payload.action === "send_now") {
+      if (!payload.messageId) return json({ error: "messageId is required to send now." }, 400);
+      if (!atUsername || !atApiKey) {
+        return json({ error: "SMS is not configured. Set AT_USERNAME and AT_API_KEY secrets." }, 500);
+      }
+
+      const admin = createClient(supabaseUrl, serviceRoleKey, {
+        auth: { autoRefreshToken: false, persistSession: false },
+      });
+
+      const { data: claimed, error: claimError } = await admin
+        .from("sms_messages")
+        .update({ status: "pending" })
+        .eq("id", payload.messageId)
+        .eq("status", "scheduled")
+        .select("id, kind, body, audience, patient_id")
+        .maybeSingle();
+      if (claimError) return json({ error: claimError.message }, 500);
+      if (!claimed) {
+        const { data: existing } = await admin
+          .from("sms_messages")
+          .select("id, status")
+          .eq("id", payload.messageId)
+          .maybeSingle();
+        if (!existing) return json({ error: "Message not found." }, 404);
+        return json({ error: "Only scheduled messages can be sent now." }, 400);
+      }
+
+      const resolved = await resolveScheduledRecipients(admin, claimed);
+      if (resolved.error || !resolved.recipients.length) {
+        await admin
+          .from("sms_messages")
+          .update({ status: "failed", failed_count: 1 })
+          .eq("id", claimed.id);
+        return json({ error: resolved.error ?? "No recipients to message." }, 400);
+      }
+
+      const result = await deliverToRecipients({
+        admin,
+        messageId: claimed.id,
+        recipients: resolved.recipients,
+        messageBody: claimed.body,
+        atUsername,
+        atApiKey,
+        atSender,
+      });
+      if (result.error) return json(result, 500);
+      return json(result);
+    }
+
     if (payload.action !== "send") return json({ error: "Unknown action." }, 400);
 
     if (!atUsername || !atApiKey) {
@@ -410,124 +674,17 @@ Deno.serve(async (req) => {
       .single();
     if (msgError || !msg) return json({ error: msgError?.message ?? "Could not create message." }, 400);
 
-    const host = atHost(atUsername);
-
-    let sentCount = 0;
-    let failedCount = 0;
-    const failures: { phone: string; error: string }[] = [];
-    const recipientRows: Record<string, unknown>[] = [];
-
-    for (let i = 0; i < recipients.length; i += BATCH) {
-      const batch = recipients.slice(i, i + BATCH);
-      const form = new URLSearchParams();
-      form.set("username", atUsername);
-      form.set("to", batch.map((r) => r.phone).join(","));
-      form.set("message", messageBody);
-      if (atSender) form.set("from", atSender);
-
-      const atRes = await fetch(`${host}/version1/messaging`, {
-        method: "POST",
-        headers: {
-          apiKey: atApiKey,
-          Accept: "application/json",
-          "Content-Type": "application/x-www-form-urlencoded",
-        },
-        body: form.toString(),
-      });
-
-      const atJson = await atRes.json().catch(() => null);
-      if (!atRes.ok) {
-        const err =
-          atJson?.SMSMessageData?.Message ??
-          atJson?.message ??
-          `Africa's Talking error (${atRes.status})`;
-        for (const r of batch) {
-          failedCount++;
-          failures.push({ phone: r.phone, error: String(err) });
-          recipientRows.push({
-            message_id: msg.id,
-            patient_id: r.id,
-            phone: r.phone,
-            status: "failed",
-            error: String(err),
-          });
-        }
-        continue;
-      }
-
-      const recipientsOut = atJson?.SMSMessageData?.Recipients ?? [];
-      const byPhone = new Map<
-        string,
-        { statusCode: number; status: string; messageId?: string; cost?: string; number?: string }
-      >();
-      for (const item of recipientsOut) {
-        if (!item?.number) continue;
-        byPhone.set(phoneLookupKey(String(item.number)), item);
-      }
-
-      for (const r of batch) {
-        const hit = byPhone.get(phoneLookupKey(r.phone));
-        const ok = hit && [100, 101, 102].includes(Number(hit.statusCode));
-        if (ok) {
-          sentCount++;
-          recipientRows.push({
-            message_id: msg.id,
-            patient_id: r.id,
-            phone: r.phone,
-            status: "sent",
-            provider_message_id: hit?.messageId ?? null,
-            cost: hit?.cost ?? null,
-          });
-        } else {
-          failedCount++;
-          const err = hit
-            ? `${hit.status || "Rejected"} (code ${hit.statusCode ?? "—"})`
-            : "No Africa's Talking response for this number";
-          failures.push({ phone: r.phone, error: String(err) });
-          recipientRows.push({
-            message_id: msg.id,
-            patient_id: r.id,
-            phone: r.phone,
-            status: "failed",
-            error: String(err),
-            provider_message_id: hit?.messageId ?? null,
-            cost: hit?.cost ?? null,
-          });
-        }
-      }
-    }
-
-    const status =
-      failedCount === 0 ? "sent" : sentCount === 0 ? "failed" : "partial";
-
-    const { error: recipientsError } = await admin
-      .from("sms_recipients")
-      .insert(recipientRows);
-    const { error: messageError } = await admin
-      .from("sms_messages")
-      .update({ sent_count: sentCount, failed_count: failedCount, status })
-      .eq("id", msg.id);
-
-    if (recipientsError || messageError) {
-      const details = [
-        recipientsError && `recipient results: ${recipientsError.message}`,
-        messageError && `message status: ${messageError.message}`,
-      ].filter(Boolean).join("; ");
-      return json({
-        error: `Africa's Talking send completed, but database persistence failed: ${details}`,
-        messageId: msg.id,
-      }, 500);
-    }
-
-    return json({
-      ok: true,
+    const result = await deliverToRecipients({
+      admin,
       messageId: msg.id,
-      recipientCount: recipients.length,
-      sentCount,
-      failedCount,
-      status,
-      failures: failures.slice(0, 20),
+      recipients,
+      messageBody,
+      atUsername,
+      atApiKey,
+      atSender,
     });
+    if (result.error) return json(result, 500);
+    return json(result);
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unexpected error";
     return json({ error: message }, 500);
